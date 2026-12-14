@@ -11,6 +11,7 @@ set -euo pipefail
 BOARD="x96-max-plus"          # x96-max-plus | h96-max-x3 | hg680p | b860h | hg680-fj | advan-at01-ax810 | generic
 CUSTOM_DTB=""
 BASE_IMG_PATH=""
+BASE_IMG_URL=""
 OUTPUT_DIR="$(pwd)/output"
 WORK_DIR="$(pwd)/work"
 EXTRA_SPACE_MB=3072           # Extra space added to rootfs for cutefish-desktop & apps
@@ -25,6 +26,7 @@ Options:
   --board <name>        Target board: x96-max-plus (default), h96-max-x3, hg680p, b860h, hg680-fj, advan-at01-ax810, generic
   --dtb <filename>      Override DTB filename (e.g. meson-sm1-x96-max-plus-100m.dtb)
   --base-img <path>     Use a local Armbian Debian Trixie .img/.img.gz/.img.xz
+  --base-url <url>      Download base image directly from a custom URL (e.g. devmfc S905X4)
   --output-dir <dir>    Directory for final bootable image (default: ./output)
   --extra-mb <MB>       Extra rootfs space in MB (default: 3072)
   --no-compress         Skip .xz compression of the final .img
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --board)       BOARD="$2"; shift 2 ;;
     --dtb)         CUSTOM_DTB="$2"; shift 2 ;;
     --base-img)    BASE_IMG_PATH="$2"; shift 2 ;;
+    --base-url)    BASE_IMG_URL="$2"; shift 2 ;;
     --output-dir)  OUTPUT_DIR="$2"; shift 2 ;;
     --extra-mb)    EXTRA_SPACE_MB="$2"; shift 2 ;;
     --no-compress) SKIP_COMPRESS="true"; shift ;;
@@ -83,7 +86,7 @@ resolve_dtb() {
     hg680p)           echo "meson-gxl-s905x-p212.dtb" ;;
     b860h)            echo "meson-gxl-s905x-b860h.dtb" ;;
     hg680-fj)         echo "meson-g12a-s905x2-hg680-fj.dtb" ;;
-    advan-at01-ax810) echo "meson-sc2-s905x4-ah212.dtb" ;;
+    advan-at01-ax810) echo "meson-sc2-s905x4-akari-ax810.dtb" ;;
     generic)          echo "meson-sm1-s905x3.dtb" ;;
     *)
       err "Board tidak dikenal: $BOARD"
@@ -177,10 +180,15 @@ download_base_image() {
   echo "$dest"
 }
 
-if [[ -z "$BASE_IMG_PATH" ]]; then
-  BASE_ARCHIVE="$(download_base_image)"
-else
+if [[ -n "$BASE_IMG_PATH" ]]; then
   BASE_ARCHIVE="$BASE_IMG_PATH"
+elif [[ -n "$BASE_IMG_URL" ]]; then
+  local_name="$(basename "${BASE_IMG_URL%%\?*}")"
+  BASE_ARCHIVE="$WORK_DIR/$local_name"
+  log "Mengunduh base image dari custom URL: $BASE_IMG_URL"
+  curl -fL --progress-bar -o "$BASE_ARCHIVE" "$BASE_IMG_URL"
+else
+  BASE_ARCHIVE="$(download_base_image)"
 fi
 
 BUILD_DATE="$(date +%Y%m%d)"
@@ -236,7 +244,7 @@ configure_dtb() {
         done
         ;;
       advan-at01-ax810)
-        for cand in meson-sc2-s905x4-advan-at01.dtb meson-sc2-s905x4-ah212.dtb meson-sc2-s905x4-x96-x4.dtb; do
+        for cand in meson-sc2-s905x4-akari-ax810.dtb meson-sc2-s905x4-advan-at01.dtb meson-sc2-s905x4-ah212.dtb meson-sc2-s905x4-x96-x4.dtb; do
           if [[ -f "$MNT_BOOT/dtb/amlogic/${cand}" ]]; then
             chosen_dtb="$cand"
             break
