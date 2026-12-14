@@ -144,23 +144,24 @@ trap cleanup EXIT
 # ------------------------------------------------------------------------------
 download_base_image() {
   log "Mencari release terbaru Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO..."
-  local api_url="https://api.github.com/repos/${ARMBIAN_REPO}/releases?per_page=20"
+  local api_url="https://api.github.com/repos/${ARMBIAN_REPO}/releases?per_page=50"
+  local all_urls
+  all_urls="$(curl -fsSL "$api_url" | jq -r '.[] | .assets[] | .browser_download_url' | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' || true)"
+
   local download_url=""
-
-  download_url="$(curl -fsSL "$api_url" | jq -r '
-    .[] | .assets[] | .browser_download_url
-  ' | grep -iE "amlogic_${TARGET_SOC}_" | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' | head -n 1 || true)"
-
-  # Fallback: if generic amlogic_<soc>_ not found (e.g. s905x-hg680p / s905x2-hg680fj), try board-specific
+  download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}_" | head -n 1 || true)"
   if [[ -z "$download_url" ]]; then
-    download_url="$(curl -fsSL "$api_url" | jq -r '
-      .[] | .assets[] | .browser_download_url
-    ' | grep -iE "amlogic_${TARGET_SOC}" | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' | head -n 1 || true)"
+    download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}" | head -n 1 || true)"
+  fi
+  if [[ -z "$download_url" ]]; then
+    download_url="$(echo "$all_urls" | grep -iE "${TARGET_SOC}" | head -n 1 || true)"
   fi
 
   if [[ -z "$download_url" ]]; then
-    err "Gagal menemukan aset Armbian Debian 13 (Trixie) ${TARGET_SOC} secara otomatis."
-    err "Silakan unduh manual dari https://github.com/${ARMBIAN_REPO}/releases lalu jalankan dengan --base-img <file>"
+    err "Gagal menemukan aset Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO."
+    warn "Aset Trixie yang tersedia di 50 release terakhir:"
+    echo "$all_urls" | xargs -r -n1 basename | head -n 30 | sed 's/^/  - /' >&2
+    err "Jika ${TARGET_SOC} tidak tersedia di release ophub, unduh base image lalu jalankan dengan --base-img <file>"
     exit 1
   fi
 
@@ -265,6 +266,13 @@ configure_dtb() {
     else
       echo "FDT=/${dtb_rel}" >> "$MNT_BOOT/uEnv.txt"
     fi
+    # S905X (Mali-450 / GLES 2.0 only): blacklist lima & use 720p for 2.25x faster llvmpipe rendering
+    if [[ "$TARGET_SOC" == "s905x" ]]; then
+      log "Optimasi S905X: menambahkan module_blacklist=lima & resolusi 1280x720@60e di uEnv.txt"
+      grep -q "module_blacklist=lima" "$MNT_BOOT/uEnv.txt" || \
+        sed -i "s|^APPEND=|APPEND=module_blacklist=lima |" "$MNT_BOOT/uEnv.txt"
+      sed -i "s|video=HDMI-A-1:1920x1080@60e|video=HDMI-A-1:1280x720@60e|g" "$MNT_BOOT/uEnv.txt"
+    fi
   fi
 
   if [[ -f "$MNT_BOOT/extlinux/extlinux.conf" ]]; then
@@ -318,15 +326,35 @@ apt-get install -y \
   mesa-vulkan-drivers libgl1-mesa-dri \
   pipewire pipewire-pulse wireplumber \
   fonts-noto fonts-noto-color-emoji \
-  seatd xwayland
+  xwayland zram-tools
 
-# Enable display manager & services
-systemctl enable seatd || true
+# Enable display manager & services (use systemd-logind, do NOT enable seatd as it conflicts with cutefish-dm VT switch)
 systemctl enable NetworkManager || true
 if [[ -f /usr/lib/systemd/system/cutefish-dm.service || -f /etc/systemd/system/cutefish-dm.service ]]; then
   systemctl enable cutefish-dm.service || true
 fi
 systemctl set-default graphical.target || true
+
+# ------------------------------------------------------------------------------
+# Optimasi performa untuk STB ARM64 (RAM 2GB-4GB)
+# ------------------------------------------------------------------------------
+echo "[CHROOT] Menerapkan optimasi ZRAM, sysctl, dan matikan service berat..."
+cat > /etc/default/zramswap <<'ZRAM_EOF'
+ALGO=lz4
+PERCENT=50
+PRIORITY=100
+ZRAM_EOF
+systemctl enable zramswap || true
+
+cat > /etc/sysctl.d/99-stb-cutefish.conf <<'SYSCTL_EOF'
+vm.swappiness=100
+vm.vfs_cache_pressure=50
+vm.dirty_background_ratio=5
+vm.dirty_ratio=10
+SYSCTL_EOF
+
+# Disable unnecessary background timers/services to save RAM & CPU
+systemctl disable apt-daily.timer apt-daily-upgrade.timer man-db.timer ModemManager.service 2>/dev/null || true
 
 # Clean apt cache
 apt-get autoremove -y
@@ -337,6 +365,17 @@ CHROOT_EOF
 chmod +x "$MNT_ROOT/tmp/install-cutefish-debian.sh"
 log "Memulai instalasi CutefishOS dari APT resmi di dalam chroot..."
 chroot "$MNT_ROOT" /tmp/install-cutefish-debian.sh
+
+# Blacklist buggy UART Bluetooth ONLY on HG680P
+if [[ "$BOARD" == "hg680p" ]]; then
+  log "Khusus HG680P: menonaktifkan Bluetooth UART (blacklist-amlogic-bt.conf)"
+  cat > "$MNT_ROOT/etc/modprobe.d/blacklist-amlogic-bt.conf" <<'BT_EOF'
+blacklist hci_uart
+blacklist btbcm
+blacklist btintel
+blacklist btrtl
+BT_EOF
+fi
 
 rm -f "$MNT_ROOT/tmp/install-cutefish-debian.sh"
 if [[ -n "$RESOLV_SYMLINK" ]]; then
