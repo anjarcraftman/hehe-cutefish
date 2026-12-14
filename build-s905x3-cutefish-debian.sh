@@ -9,6 +9,7 @@ set -euo pipefail
 
 # Defaults
 BOARD="x96-max-plus"          # x96-max-plus | h96-max-x3 | hg680p | b860h | hg680-fj | advan-at01-ax810 | generic
+KERNEL_SERIES="6.6"           # 6.6 (LTS, stabil untuk S905X3) | 6.12 | any
 CUSTOM_DTB=""
 BASE_IMG_PATH=""
 BASE_IMG_URL=""
@@ -24,6 +25,7 @@ Usage: sudo $0 [OPTIONS]
 
 Options:
   --board <name>        Target board: x96-max-plus (default), h96-max-x3, hg680p, b860h, hg680-fj, advan-at01-ax810, generic
+  --kernel <series>     Preferred kernel series: 6.6 (default, LTS), 6.12, or any
   --dtb <filename>      Override DTB filename (e.g. meson-sm1-x96-max-plus-100m.dtb)
   --base-img <path>     Use a local Armbian Debian Trixie .img/.img.gz/.img.xz
   --base-url <url>      Download base image directly from a custom URL (e.g. devmfc S905X4)
@@ -46,6 +48,7 @@ err()  { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --board)       BOARD="$2"; shift 2 ;;
+    --kernel)      KERNEL_SERIES="$2"; shift 2 ;;
     --dtb)         CUSTOM_DTB="$2"; shift 2 ;;
     --base-img)    BASE_IMG_PATH="$2"; shift 2 ;;
     --base-url)    BASE_IMG_URL="$2"; shift 2 ;;
@@ -162,12 +165,20 @@ download_base_image() {
     local all_urls
     all_urls="$(curl -fsSL "$api_url" | jq -r '.[] | .assets[] | .browser_download_url' | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' || true)"
 
-    download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}_" | head -n 1 || true)"
-    if [[ -z "$download_url" ]]; then
-      download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}" | head -n 1 || true)"
+    local soc_urls=""
+    soc_urls="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}_" || true)"
+    if [[ -z "$soc_urls" ]]; then
+      soc_urls="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}" || true)"
+    fi
+    if [[ -z "$soc_urls" ]]; then
+      soc_urls="$(echo "$all_urls" | grep -iE "${TARGET_SOC}" || true)"
+    fi
+
+    if [[ "$KERNEL_SERIES" != "any" && -n "$soc_urls" ]]; then
+      download_url="$(echo "$soc_urls" | grep -E "_${KERNEL_SERIES}\." | head -n 1 || true)"
     fi
     if [[ -z "$download_url" ]]; then
-      download_url="$(echo "$all_urls" | grep -iE "${TARGET_SOC}" | head -n 1 || true)"
+      download_url="$(echo "$soc_urls" | head -n 1 || true)"
     fi
 
     if [[ -z "$download_url" ]]; then
