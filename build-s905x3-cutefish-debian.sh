@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# CutefishOS Bootable Image Builder for Amlogic STB
+# Supported: X96 Max+, H96 Max X3 (S905X3), HG680P & B860H V1/V2 (S905X), HG680-FJ (S905X2), Advan AT01/Akari AX810 (S905X4)
+# Base: Armbian Debian 13 (Trixie) ARM64 from ophub/amlogic-s9xxx-armbian
+# Desktop: Official CutefishOS APT repository (https://download.cutefish.org/debian)
+# ==============================================================================
+set -euo pipefail
+
+# Defaults
+BOARD="x96-max-plus"          # x96-max-plus | h96-max-x3 | hg680p | b860h | hg680-fj | advan-at01-ax810 | generic
+CUSTOM_DTB=""
+BASE_IMG_PATH=""
+OUTPUT_DIR="$(pwd)/output"
+WORK_DIR="$(pwd)/work"
+EXTRA_SPACE_MB=3072           # Extra space added to rootfs for cutefish-desktop & apps
+ARMBIAN_REPO="ophub/amlogic-s9xxx-armbian"
+SKIP_COMPRESS="false"
+
+usage() {
+  cat <<EOF
+Usage: sudo $0 [OPTIONS]
+
+Options:
+  --board <name>        Target board: x96-max-plus (default), h96-max-x3, hg680p, b860h, hg680-fj, advan-at01-ax810, generic
+  --dtb <filename>      Override DTB filename (e.g. meson-sm1-x96-max-plus-100m.dtb)
+  --base-img <path>     Use a local Armbian Debian Trixie .img/.img.gz/.img.xz
+  --output-dir <dir>    Directory for final bootable image (default: ./output)
+  --extra-mb <MB>       Extra rootfs space in MB (default: 3072)
+  --no-compress         Skip .xz compression of the final .img
+  -h, --help            Show this help message
+
+Examples:
+  sudo $0 --board x96-max-plus
+  sudo $0 --board h96-max-x3
+  sudo $0 --board x96-max-plus --dtb meson-sm1-x96-max-plus-100m.dtb
+EOF
+}
+
+log()  { echo -e "\033[1;34m[INFO]\033[0m $*" >&2; }
+warn() { echo -e "\033[1;33m[WARN]\033[0m $*" >&2; }
+err()  { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --board)       BOARD="$2"; shift 2 ;;
+    --dtb)         CUSTOM_DTB="$2"; shift 2 ;;
+    --base-img)    BASE_IMG_PATH="$2"; shift 2 ;;
+    --output-dir)  OUTPUT_DIR="$2"; shift 2 ;;
+    --extra-mb)    EXTRA_SPACE_MB="$2"; shift 2 ;;
+    --no-compress) SKIP_COMPRESS="true"; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             err "Unknown option: $1"; usage; exit 1 ;;
+  esac
+done
+
+if [[ $EUID -ne 0 ]]; then
+  err "Script ini harus dijalankan sebagai root (gunakan sudo)."
+  exit 1
+fi
+
+resolve_soc() {
+  case "$BOARD" in
+    x96-max-plus|h96-max-x3|generic) echo "s905x3" ;;
+    hg680p|b860h)                    echo "s905x" ;;
+    hg680-fj)                        echo "s905x2" ;;
+    advan-at01-ax810)                echo "s905x4" ;;
+    *)
+      err "Board tidak dikenal: $BOARD (pilih: x96-max-plus, h96-max-x3, hg680p, b860h, hg680-fj, advan-at01-ax810, generic)"
+      exit 1
+      ;;
+  esac
+}
+
+resolve_dtb() {
+  if [[ -n "$CUSTOM_DTB" ]]; then
+    echo "$CUSTOM_DTB"
+    return
+  fi
+  case "$BOARD" in
+    x96-max-plus)     echo "meson-sm1-x96-max-plus.dtb" ;;
+    h96-max-x3)       echo "meson-sm1-h96-max-x3.dtb" ;;
+    hg680p)           echo "meson-gxl-s905x-p212.dtb" ;;
+    b860h)            echo "meson-gxl-s905x-b860h.dtb" ;;
+    hg680-fj)         echo "meson-g12a-s905x2-hg680-fj.dtb" ;;
+    advan-at01-ax810) echo "meson-sc2-s905x4-ah212.dtb" ;;
+    generic)          echo "meson-sm1-s905x3.dtb" ;;
+    *)
+      err "Board tidak dikenal: $BOARD"
+      exit 1
+      ;;
+  esac
+}
+
+TARGET_SOC="$(resolve_soc)"
+TARGET_DTB="$(resolve_dtb)"
+log "Target board : $BOARD"
+log "Target SoC   : $TARGET_SOC"
+log "Target DTB   : $TARGET_DTB"
+log "Base OS      : Armbian Debian 13 (Trixie) ARM64"
+log "Desktop      : CutefishOS Official APT (trixie-nightly)"
+
+REQUIRED_CMDS=(curl jq losetup parted resize2fs e2fsck mount umount xz gzip)
+for cmd in "${REQUIRED_CMDS[@]}"; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    err "Perintah '$cmd' tidak ditemukan. Install: sudo apt-get install -y curl jq parted e2fsprogs xz-utils gzip"
+    exit 1
+  fi
+done
+
+HOST_ARCH="$(uname -m)"
+if [[ "$HOST_ARCH" != "aarch64" && "$HOST_ARCH" != "arm64" ]]; then
+  if ! command -v qemu-aarch64-static >/dev/null 2>&1; then
+    err "Host bukan ARM64 ($HOST_ARCH) dan qemu-aarch64-static tidak ditemukan."
+    err "Install: sudo apt-get install -y qemu-user-static binfmt-support"
+    exit 1
+  fi
+  log "Mode cross-chroot via qemu-aarch64-static (host: $HOST_ARCH)"
+else
+  log "Mode native ARM64 (host: $HOST_ARCH)"
+fi
+
+mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
+MNT_ROOT="$WORK_DIR/mnt_root"
+MNT_BOOT="$WORK_DIR/mnt_boot"
+LOOP_DEV=""
+
+cleanup() {
+  set +e
+  log "Membersihkan mount dan loop device..."
+  for mp in "$MNT_ROOT/dev/pts" "$MNT_ROOT/dev" "$MNT_ROOT/proc" "$MNT_ROOT/sys" "$MNT_ROOT/run" "$MNT_BOOT" "$MNT_ROOT"; do
+    if mountpoint -q "$mp" 2>/dev/null; then
+      umount -lf "$mp" 2>/dev/null || true
+    fi
+  done
+  if [[ -n "$LOOP_DEV" && -b "$LOOP_DEV" ]]; then
+    losetup -d "$LOOP_DEV" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+# ------------------------------------------------------------------------------
+# Step 1: Download Armbian Debian 13 (Trixie) generic base image for TARGET_SOC
+# ------------------------------------------------------------------------------
+download_base_image() {
+  log "Mencari release terbaru Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO..."
+  local api_url="https://api.github.com/repos/${ARMBIAN_REPO}/releases?per_page=20"
+  local download_url=""
+
+  download_url="$(curl -fsSL "$api_url" | jq -r '
+    .[] | .assets[] | .browser_download_url
+  ' | grep -iE "amlogic_${TARGET_SOC}_" | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' | head -n 1 || true)"
+
+  # Fallback: if generic amlogic_<soc>_ not found (e.g. s905x-hg680p / s905x2-hg680fj), try board-specific
+  if [[ -z "$download_url" ]]; then
+    download_url="$(curl -fsSL "$api_url" | jq -r '
+      .[] | .assets[] | .browser_download_url
+    ' | grep -iE "amlogic_${TARGET_SOC}" | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' | head -n 1 || true)"
+  fi
+
+  if [[ -z "$download_url" ]]; then
+    err "Gagal menemukan aset Armbian Debian 13 (Trixie) ${TARGET_SOC} secara otomatis."
+    err "Silakan unduh manual dari https://github.com/${ARMBIAN_REPO}/releases lalu jalankan dengan --base-img <file>"
+    exit 1
+  fi
+
+  local filename
+  filename="$(basename "$download_url")"
+  local dest="$WORK_DIR/$filename"
+  if [[ ! -f "$dest" ]]; then
+    log "Mengunduh: $filename"
+    curl -fL --progress-bar -o "$dest" "$download_url"
+  else
+    log "Menggunakan cache base image: $dest"
+  fi
+  echo "$dest"
+}
+
+if [[ -z "$BASE_IMG_PATH" ]]; then
+  BASE_ARCHIVE="$(download_base_image)"
+else
+  BASE_ARCHIVE="$BASE_IMG_PATH"
+fi
+
+BUILD_DATE="$(date +%Y%m%d)"
+OUT_IMG_NAME="CutefishOS-Debian13-arm64-${TARGET_SOC}-${BOARD}-${BUILD_DATE}.img"
+WORK_IMG="$WORK_DIR/$OUT_IMG_NAME"
+
+log "Menyiapkan working image: $WORK_IMG"
+case "$BASE_ARCHIVE" in
+  *.img.gz) gzip -dc "$BASE_ARCHIVE" > "$WORK_IMG" ;;
+  *.img.xz) xz -dc "$BASE_ARCHIVE" > "$WORK_IMG" ;;
+  *.img)    cp -f "$BASE_ARCHIVE" "$WORK_IMG" ;;
+  *)        err "Format base image tidak didukung: $BASE_ARCHIVE"; exit 1 ;;
+esac
+
+# ------------------------------------------------------------------------------
+# Step 2: Expand rootfs partition
+# ------------------------------------------------------------------------------
+log "Menambah kapasitas image sebesar ${EXTRA_SPACE_MB}MB..."
+dd if=/dev/zero bs=1M count="$EXTRA_SPACE_MB" >> "$WORK_IMG" status=progress
+
+LOOP_DEV="$(losetup --find --show --partscan "$WORK_IMG")"
+log "Loop device terpasang: $LOOP_DEV"
+
+PART_BOOT="${LOOP_DEV}p1"
+PART_ROOT="${LOOP_DEV}p2"
+
+log "Memperluas partisi rootfs ($PART_ROOT)..."
+parted -s "$LOOP_DEV" resizepart 2 100%
+e2fsck -f -y "$PART_ROOT" || true
+resize2fs "$PART_ROOT"
+
+mkdir -p "$MNT_ROOT" "$MNT_BOOT"
+mount "$PART_ROOT" "$MNT_ROOT"
+mount "$PART_BOOT" "$MNT_BOOT"
+
+# ------------------------------------------------------------------------------
+# Step 3: Configure DTB for target board (with safe fallback)
+# ------------------------------------------------------------------------------
+configure_dtb() {
+  local chosen_dtb="$TARGET_DTB"
+  if [[ ! -f "$MNT_BOOT/dtb/amlogic/${chosen_dtb}" ]]; then
+    warn "DTB ${chosen_dtb} tidak ditemukan, mencari fallback yang cocok..."
+    case "$BOARD" in
+      b860h)
+        [[ -f "$MNT_BOOT/dtb/amlogic/meson-gxl-s905x-p212.dtb" ]] && chosen_dtb="meson-gxl-s905x-p212.dtb"
+        ;;
+      hg680-fj)
+        for cand in meson-g12a-hg680-fj.dtb meson-g12a-x96-max.dtb meson-g12a-u200.dtb; do
+          if [[ -f "$MNT_BOOT/dtb/amlogic/${cand}" ]]; then
+            chosen_dtb="$cand"
+            break
+          fi
+        done
+        ;;
+      advan-at01-ax810)
+        for cand in meson-sc2-s905x4-advan-at01.dtb meson-sc2-s905x4-ah212.dtb meson-sc2-s905x4-x96-x4.dtb; do
+          if [[ -f "$MNT_BOOT/dtb/amlogic/${cand}" ]]; then
+            chosen_dtb="$cand"
+            break
+          fi
+        done
+        if [[ ! -f "$MNT_BOOT/dtb/amlogic/${chosen_dtb}" ]]; then
+          local first_sc2
+          first_sc2="$(ls -1 "$MNT_BOOT/dtb/amlogic/"*sc2*.dtb "$MNT_BOOT/dtb/amlogic/"*s905x4*.dtb 2>/dev/null | head -n 1 || true)"
+          [[ -n "$first_sc2" ]] && chosen_dtb="$(basename "$first_sc2")"
+        fi
+        ;;
+    esac
+  fi
+
+  local dtb_rel="dtb/amlogic/${chosen_dtb}"
+  if [[ -f "$MNT_BOOT/$dtb_rel" ]]; then
+    log "DTB digunakan: $dtb_rel"
+  else
+    warn "DTB $dtb_rel tidak ditemukan di $MNT_BOOT/dtb/amlogic/."
+    ls -1 "$MNT_BOOT/dtb/amlogic/"*.dtb 2>/dev/null | head -n 20 | sed 's/^/  - /' || true
+  fi
+
+  if [[ -f "$MNT_BOOT/uEnv.txt" ]]; then
+    log "Mengupdate FDT di uEnv.txt -> /${dtb_rel}"
+    if grep -q '^FDT=' "$MNT_BOOT/uEnv.txt"; then
+      sed -i "s|^FDT=.*|FDT=/${dtb_rel}|g" "$MNT_BOOT/uEnv.txt"
+    else
+      echo "FDT=/${dtb_rel}" >> "$MNT_BOOT/uEnv.txt"
+    fi
+  fi
+
+  if [[ -f "$MNT_BOOT/extlinux/extlinux.conf" ]]; then
+    log "Mengupdate FDT di extlinux.conf -> /${dtb_rel}"
+    sed -i "s|^\s*FDT .*|  FDT /${dtb_rel}|g" "$MNT_BOOT/extlinux/extlinux.conf"
+  fi
+}
+
+configure_dtb
+
+# ------------------------------------------------------------------------------
+# Step 4: Install CutefishOS from official Debian 13 (Trixie) APT repo
+# ------------------------------------------------------------------------------
+if [[ "$HOST_ARCH" != "aarch64" && "$HOST_ARCH" != "arm64" ]]; then
+  cp "$(command -v qemu-aarch64-static)" "$MNT_ROOT/usr/bin/"
+fi
+
+RESOLV_SYMLINK=""
+if [[ -L "$MNT_ROOT/etc/resolv.conf" ]]; then
+  RESOLV_SYMLINK="$(readlink "$MNT_ROOT/etc/resolv.conf")"
+  rm -f "$MNT_ROOT/etc/resolv.conf"
+fi
+cp -L /etc/resolv.conf "$MNT_ROOT/etc/resolv.conf"
+mount --bind /dev     "$MNT_ROOT/dev"
+mount --bind /dev/pts "$MNT_ROOT/dev/pts"
+mount -t proc proc    "$MNT_ROOT/proc"
+mount -t sysfs sysfs  "$MNT_ROOT/sys"
+
+cat > "$MNT_ROOT/tmp/install-cutefish-debian.sh" <<'CHROOT_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+echo "[CHROOT] Menyiapkan prerequisites & keyrings..."
+apt-get update
+apt-get install -y --no-install-recommends curl ca-certificates gnupg
+
+echo "[CHROOT] Menambahkan repository resmi CutefishOS (trixie-nightly)..."
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSLo /etc/apt/keyrings/cutefish.asc https://download.cutefish.org/debian/cutefish.asc
+chmod 0644 /etc/apt/keyrings/cutefish.asc
+echo "deb [signed-by=/etc/apt/keyrings/cutefish.asc] https://download.cutefish.org/debian trixie-nightly main" \
+  > /etc/apt/sources.list.d/cutefish.list
+
+echo "[CHROOT] Menginstall cutefish-desktop & komponen grafis/audio..."
+apt-get update
+apt-get install -y \
+  cutefish-desktop \
+  network-manager \
+  mesa-vulkan-drivers libgl1-mesa-dri \
+  pipewire pipewire-pulse wireplumber \
+  fonts-noto fonts-noto-color-emoji \
+  seatd xwayland
+
+# Enable display manager & services
+systemctl enable seatd || true
+systemctl enable NetworkManager || true
+if [[ -f /usr/lib/systemd/system/cutefish-dm.service || -f /etc/systemd/system/cutefish-dm.service ]]; then
+  systemctl enable cutefish-dm.service || true
+fi
+systemctl set-default graphical.target || true
+
+# Clean apt cache
+apt-get autoremove -y
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+CHROOT_EOF
+
+chmod +x "$MNT_ROOT/tmp/install-cutefish-debian.sh"
+log "Memulai instalasi CutefishOS dari APT resmi di dalam chroot..."
+chroot "$MNT_ROOT" /tmp/install-cutefish-debian.sh
+
+rm -f "$MNT_ROOT/tmp/install-cutefish-debian.sh"
+if [[ -n "$RESOLV_SYMLINK" ]]; then
+  rm -f "$MNT_ROOT/etc/resolv.conf"
+  ln -s "$RESOLV_SYMLINK" "$MNT_ROOT/etc/resolv.conf"
+fi
+if [[ "$HOST_ARCH" != "aarch64" && "$HOST_ARCH" != "arm64" ]]; then
+  rm -f "$MNT_ROOT/usr/bin/qemu-aarch64-static"
+fi
+
+# ------------------------------------------------------------------------------
+# Step 5: Finalize and compress bootable image
+# ------------------------------------------------------------------------------
+sync
+cleanup
+trap - EXIT
+
+FINAL_IMG="$OUTPUT_DIR/$OUT_IMG_NAME"
+mv -f "$WORK_IMG" "$FINAL_IMG"
+
+if [[ "$SKIP_COMPRESS" != "true" ]]; then
+  log "Mengompres image ke .xz..."
+  xz -T0 -6 -f "$FINAL_IMG"
+  log "SELESAI! File bootable siap flash: ${FINAL_IMG}.xz"
+else
+  log "SELESAI! File bootable siap flash: ${FINAL_IMG}"
+fi
