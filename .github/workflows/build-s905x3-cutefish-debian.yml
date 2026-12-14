@@ -1,0 +1,62 @@
+name: Build CutefishOS Amlogic STB (Debian 13 Trixie ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      board:
+        description: "Target STB Amlogic"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - s905x3
+          - x96-max-plus
+          - h96-max-x3
+          - hg680p
+          - b860h
+          - hg680-fj
+          - advan-at01-ax810
+      custom_dtb:
+        description: "Optional: override DTB filename (kosongkan untuk default)"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    name: Build Debian 13 (${{ matrix.board }})
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        board: >-
+          ${{ github.event.inputs.board == 'all'
+              && fromJson('["x96-max-plus", "h96-max-x3", "hg680p", "b860h", "hg680-fj", "advan-at01-ax810"]')
+              || (github.event.inputs.board == 's905x3'
+                  && fromJson('["x96-max-plus", "h96-max-x3"]')
+                  || fromJson(format('["{0}"]', github.event.inputs.board))) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl jq parted e2fsprogs xz-utils gzip
+
+      - name: Build CutefishOS Debian 13 bootable image
+        run: |
+          chmod +x ./build-s905x3-cutefish-debian.sh
+          EXTRA_ARGS=""
+          if [ -n "${{ github.event.inputs.custom_dtb }}" ]; then
+            EXTRA_ARGS="--dtb ${{ github.event.inputs.custom_dtb }}"
+          fi
+          sudo ./build-s905x3-cutefish-debian.sh --board "${{ matrix.board }}" $EXTRA_ARGS
+
+      - name: Upload bootable image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CutefishOS-Debian13-${{ matrix.board }}
+          path: output/*.img.xz
+          retention-days: 14
