@@ -146,26 +146,37 @@ trap cleanup EXIT
 # Step 1: Download Armbian Debian 13 (Trixie) generic base image for TARGET_SOC
 # ------------------------------------------------------------------------------
 download_base_image() {
-  log "Mencari release terbaru Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO..."
-  local api_url="https://api.github.com/repos/${ARMBIAN_REPO}/releases?per_page=50"
-  local all_urls
-  all_urls="$(curl -fsSL "$api_url" | jq -r '.[] | .assets[] | .browser_download_url' | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' || true)"
-
   local download_url=""
-  download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}_" | head -n 1 || true)"
-  if [[ -z "$download_url" ]]; then
-    download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}" | head -n 1 || true)"
-  fi
-  if [[ -z "$download_url" ]]; then
-    download_url="$(echo "$all_urls" | grep -iE "${TARGET_SOC}" | head -n 1 || true)"
-  fi
 
-  if [[ -z "$download_url" ]]; then
-    err "Gagal menemukan aset Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO."
-    warn "Aset Trixie yang tersedia di 50 release terakhir:"
-    echo "$all_urls" | xargs -r -n1 basename | head -n 30 | sed 's/^/  - /' >&2
-    err "Jika ${TARGET_SOC} tidak tersedia di release ophub, unduh base image lalu jalankan dengan --base-img <file>"
-    exit 1
+  if [[ "$TARGET_SOC" == "s905x4" ]]; then
+    log "Mencari release terbaru Debian 13 (Trixie) S905X4 di devmfc/debian-on-amlogic..."
+    local devmfc_api="https://api.github.com/repos/devmfc/debian-on-amlogic/releases?per_page=10"
+    download_url="$(curl -fsSL "$devmfc_api" | jq -r '.[] | .assets[] | .browser_download_url' | grep -iE 'Debian-Trixie.*meson64.*\.img\.(xz|gz)$' | head -n 1 || true)"
+    if [[ -z "$download_url" ]]; then
+      err "Gagal menemukan aset Debian-Trixie di devmfc/debian-on-amlogic."
+      exit 1
+    fi
+  else
+    log "Mencari release terbaru Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO..."
+    local api_url="https://api.github.com/repos/${ARMBIAN_REPO}/releases?per_page=50"
+    local all_urls
+    all_urls="$(curl -fsSL "$api_url" | jq -r '.[] | .assets[] | .browser_download_url' | grep -iE 'trixie' | grep -iE '\.img\.(gz|xz)$' || true)"
+
+    download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}_" | head -n 1 || true)"
+    if [[ -z "$download_url" ]]; then
+      download_url="$(echo "$all_urls" | grep -iE "amlogic_${TARGET_SOC}" | head -n 1 || true)"
+    fi
+    if [[ -z "$download_url" ]]; then
+      download_url="$(echo "$all_urls" | grep -iE "${TARGET_SOC}" | head -n 1 || true)"
+    fi
+
+    if [[ -z "$download_url" ]]; then
+      err "Gagal menemukan aset Armbian Debian 13 (Trixie) ${TARGET_SOC} di $ARMBIAN_REPO."
+      warn "Aset Trixie yang tersedia di 50 release terakhir:"
+      echo "$all_urls" | xargs -r -n1 basename | head -n 30 | sed 's/^/  - /' >&2
+      err "Jika ${TARGET_SOC} tidak tersedia di release ophub, unduh base image lalu jalankan dengan --base-img <file>"
+      exit 1
+    fi
   fi
 
   local filename
