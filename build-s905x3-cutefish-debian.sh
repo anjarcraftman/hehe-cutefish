@@ -10,6 +10,7 @@ set -euo pipefail
 # Defaults
 BOARD="x96-max-plus"          # x96-max-plus | h96-max-x3 | hg680p | b860h | hg680-fj | advan-at01-ax810 | generic
 KERNEL_SERIES="6.6"           # 6.6 (LTS, stabil untuk S905X3) | 6.12 | any
+CUSTOM_KERNEL_DIR=""          # Path to custom ophub kernel folder (e.g. ./6.6.164)
 CUSTOM_DTB=""
 BASE_IMG_PATH=""
 BASE_IMG_URL=""
@@ -26,6 +27,7 @@ Usage: sudo $0 [OPTIONS]
 Options:
   --board <name>        Target board: x96-max-plus (default), h96-max-x3, hg680p, b860h, hg680-fj, advan-at01-ax810, generic
   --kernel <series>     Preferred kernel series: 6.6 (default, LTS), 6.12, or any
+  --custom-kernel <dir> Inject custom ophub kernel folder (boot/dtb-amlogic/modules/header .tar.gz)
   --dtb <filename>      Override DTB filename (e.g. meson-sm1-x96-max-plus-100m.dtb)
   --base-img <path>     Use a local Armbian Debian Trixie .img/.img.gz/.img.xz
   --base-url <url>      Download base image directly from a custom URL (e.g. devmfc S905X4)
@@ -48,7 +50,8 @@ err()  { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --board)       BOARD="$2"; shift 2 ;;
-    --kernel)      KERNEL_SERIES="$2"; shift 2 ;;
+    --kernel)        KERNEL_SERIES="$2"; shift 2 ;;
+    --custom-kernel) CUSTOM_KERNEL_DIR="$2"; shift 2 ;;
     --dtb)         CUSTOM_DTB="$2"; shift 2 ;;
     --base-img)    BASE_IMG_PATH="$2"; shift 2 ;;
     --base-url)    BASE_IMG_URL="$2"; shift 2 ;;
@@ -98,11 +101,19 @@ resolve_dtb() {
   esac
 }
 
+# Auto-detect ./6.6.164 if --custom-kernel not explicitly set
+if [[ -z "$CUSTOM_KERNEL_DIR" && -d "$(pwd)/6.6.164" ]]; then
+  CUSTOM_KERNEL_DIR="$(pwd)/6.6.164"
+fi
+
 TARGET_SOC="$(resolve_soc)"
 TARGET_DTB="$(resolve_dtb)"
 log "Target board : $BOARD"
 log "Target SoC   : $TARGET_SOC"
 log "Target DTB   : $TARGET_DTB"
+if [[ -n "$CUSTOM_KERNEL_DIR" ]]; then
+  log "Custom Kernel: $CUSTOM_KERNEL_DIR"
+fi
 log "Base OS      : Armbian Debian 13 (Trixie) ARM64"
 log "Desktop      : CutefishOS Official APT (trixie-nightly)"
 
@@ -214,7 +225,14 @@ else
 fi
 
 BUILD_DATE="$(date +%Y%m%d)"
-OUT_IMG_NAME="CutefishOS-Debian13-arm64-${TARGET_SOC}-${BOARD}-${BUILD_DATE}.img"
+KERNEL_TAG=""
+if [[ -n "$CUSTOM_KERNEL_DIR" ]]; then
+  k_boot="$(ls -1 "$CUSTOM_KERNEL_DIR"/boot-*.tar.gz 2>/dev/null | head -n 1 || true)"
+  if [[ -n "$k_boot" ]]; then
+    KERNEL_TAG="$(basename "$k_boot" .tar.gz | sed 's/^boot-//')-"
+  fi
+fi
+OUT_IMG_NAME="CutefishOS-Debian13-${KERNEL_TAG}arm64-${TARGET_SOC}-${BOARD}-${BUILD_DATE}.img"
 WORK_IMG="$WORK_DIR/$OUT_IMG_NAME"
 
 log "Menyiapkan working image: $WORK_IMG"
@@ -245,6 +263,62 @@ resize2fs "$PART_ROOT"
 mkdir -p "$MNT_ROOT" "$MNT_BOOT"
 mount "$PART_ROOT" "$MNT_ROOT"
 mount "$PART_BOOT" "$MNT_BOOT"
+
+# ------------------------------------------------------------------------------
+# Step 2.5: Inject custom kernel (e.g. 6.6.164-anjay) if CUSTOM_KERNEL_DIR is set
+# ------------------------------------------------------------------------------
+inject_custom_kernel() {
+  [[ -n "$CUSTOM_KERNEL_DIR" && -d "$CUSTOM_KERNEL_DIR" ]] || return 0
+
+  local boot_tar dtb_tar mod_tar hdr_tar kver
+  boot_tar="$(ls -1 "$CUSTOM_KERNEL_DIR"/boot-*.tar.gz 2>/dev/null | head -n 1 || true)"
+  dtb_tar="$(ls -1 "$CUSTOM_KERNEL_DIR"/dtb-amlogic-*.tar.gz 2>/dev/null | head -n 1 || true)"
+  mod_tar="$(ls -1 "$CUSTOM_KERNEL_DIR"/modules-*.tar.gz 2>/dev/null | head -n 1 || true)"
+  hdr_tar="$(ls -1 "$CUSTOM_KERNEL_DIR"/header-*.tar.gz 2>/dev/null | head -n 1 || true)"
+
+  if [[ -z "$boot_tar" || -z "$mod_tar" ]]; then
+    warn "Folder custom kernel ($CUSTOM_KERNEL_DIR) tidak lengkap (butuh boot-*.tar.gz & modules-*.tar.gz), dilewati."
+    return 0
+  fi
+
+  kver="$(basename "$boot_tar" .tar.gz | sed 's/^boot-//')"
+  log "Menyuntikkan custom kernel: $kver"
+
+  # 1. Boot files (zImage + uInitrd)
+  local tmp_boot="$WORK_DIR/kboot"
+  rm -rf "$tmp_boot" && mkdir -p "$tmp_boot"
+  tar -xzf "$boot_tar" -C "$tmp_boot"
+  rm -f "$MNT_BOOT"/vmlinuz-* "$MNT_BOOT"/uInitrd-* "$MNT_BOOT"/initrd.img-* "$MNT_BOOT"/config-* "$MNT_BOOT"/System.map-*
+  cp -af "$tmp_boot"/* "$MNT_BOOT/"
+  [[ -f "$MNT_BOOT/vmlinuz-${kver}" ]] && cp -f "$MNT_BOOT/vmlinuz-${kver}" "$MNT_BOOT/zImage"
+  [[ -f "$MNT_BOOT/uInitrd-${kver}" ]] && cp -f "$MNT_BOOT/uInitrd-${kver}" "$MNT_BOOT/uInitrd"
+  rm -rf "$tmp_boot"
+
+  # 2. Amlogic DTBs
+  if [[ -n "$dtb_tar" ]]; then
+    log "Mengekstrak DTB Amlogic: $(basename "$dtb_tar")"
+    mkdir -p "$MNT_BOOT/dtb/amlogic"
+    tar -xzf "$dtb_tar" -C "$MNT_BOOT/dtb/amlogic"
+  fi
+
+  # 3. Kernel modules
+  log "Mengekstrak modules: $(basename "$mod_tar")"
+  rm -rf "$MNT_ROOT/lib/modules/"*
+  mkdir -p "$MNT_ROOT/lib/modules"
+  tar -xzf "$mod_tar" -C "$MNT_ROOT/lib/modules"
+
+  # 4. Kernel headers (optional)
+  if [[ -n "$hdr_tar" ]]; then
+    log "Mengekstrak headers: $(basename "$hdr_tar")"
+    mkdir -p "$MNT_ROOT/usr/src/linux-headers-${kver}"
+    tar -xzf "$hdr_tar" -C "$MNT_ROOT/usr/src/linux-headers-${kver}"
+    ln -sfn "/usr/src/linux-headers-${kver}" "$MNT_ROOT/lib/modules/${kver}/build"
+  fi
+
+  log "Custom kernel $kver berhasil dipasang!"
+}
+
+inject_custom_kernel
 
 # ------------------------------------------------------------------------------
 # Step 3: Configure DTB for target board (with safe fallback)
