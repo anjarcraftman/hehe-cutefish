@@ -17,8 +17,25 @@ on:
           - b860h
           - hg680-fj
           - advan-at01-ax810
+      kernel:
+        description: "Versi kernel Armbian (6.6 LTS paling stabil untuk H96 Max X3)"
+        required: true
+        default: "6.6"
+        type: choice
+        options:
+          - "6.6"
+          - "6.12"
+          - "any"
+      custom_kernel:
+        description: "Folder custom kernel di repo (default: 6.6.164, kosongkan untuk kernel bawaan)"
+        required: false
+        default: "6.6.164"
       custom_dtb:
         description: "Optional: override DTB filename (kosongkan untuk default)"
+        required: false
+        default: ""
+      base_url:
+        description: "Optional: custom URL base image .img.gz/.img.xz (mis. devmfc S905X4)"
         required: false
         default: ""
 
@@ -48,9 +65,15 @@ jobs:
       - name: Build CutefishOS Debian 13 bootable image
         run: |
           chmod +x ./build-s905x3-cutefish-debian.sh
-          EXTRA_ARGS=""
+          EXTRA_ARGS="--kernel ${{ github.event.inputs.kernel }}"
+          if [ -n "${{ github.event.inputs.custom_kernel }}" ] && [ -d "${{ github.event.inputs.custom_kernel }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --custom-kernel ${{ github.event.inputs.custom_kernel }}"
+          fi
           if [ -n "${{ github.event.inputs.custom_dtb }}" ]; then
-            EXTRA_ARGS="--dtb ${{ github.event.inputs.custom_dtb }}"
+            EXTRA_ARGS="$EXTRA_ARGS --dtb ${{ github.event.inputs.custom_dtb }}"
+          fi
+          if [ -n "${{ github.event.inputs.base_url }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --base-url ${{ github.event.inputs.base_url }}"
           fi
           sudo ./build-s905x3-cutefish-debian.sh --board "${{ matrix.board }}" $EXTRA_ARGS
 
