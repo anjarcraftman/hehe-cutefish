@@ -43,6 +43,8 @@ jobs:
   build:
     name: Build Debian 13 (${{ matrix.board }})
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -83,3 +85,15 @@ jobs:
           name: CutefishOS-Debian13-${{ matrix.board }}
           path: output/*.img.xz
           retention-days: 14
+
+      - name: Publish image to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cutefish-debian13-r${{ github.run_number }}
+          name: CutefishOS Debian 13 ARM64 (Build #${{ github.run_number }})
+          body: |
+            CutefishOS Debian 13 (Trixie) ARM64 bootable image for Amlogic STB.
+            - Kernel: `${{ github.event.inputs.custom_kernel || github.event.inputs.kernel }}`
+            - Flash langsung file `.img.xz` menggunakan BalenaEtcher (atau ekstrak dulu untuk Rufus).
+          files: output/*.img.xz
+          fail_on_unmatched_files: true
